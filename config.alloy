@@ -1,0 +1,123 @@
+// Grafana Alloy log shipper for a VPS: systemd journal + all Docker container logs -> Loki.
+// Identical on every server; all per-server values come from .env (see .env.example).
+//
+// Labels on every line:
+//   job="vps"                 (router/AP syslog uses job="syslog" / "syslog-udp")
+//   host=<HOST_NAME>          stable server name from .env
+//   source="journal"|"docker"
+// Journal lines add: unit (systemd unit), level (priority keyword)
+// Docker lines add:  container, compose_project, compose_service, stream (stdout/stderr)
+
+logging {
+  level = coalesce(sys.env("ALLOY_LOG_LEVEL"), "warn")
+}
+
+// ---------------- systemd journal ----------------
+loki.relabel "journal" {
+  forward_to = []
+
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+  // Kernel and other unit-less messages: fall back to the syslog identifier (e.g. "kernel", "sudo")
+  rule {
+    source_labels = ["__journal__systemd_unit", "__journal_syslog_identifier"]
+    regex         = ";(.+)"
+    target_label  = "unit"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    target_label  = "level"
+  }
+}
+
+loki.source.journal "host" {
+  max_age       = coalesce(sys.env("JOURNAL_MAX_AGE"), "12h")
+  path          = coalesce(sys.env("JOURNAL_PATH"), "")
+  relabel_rules = loki.relabel.journal.rules
+  labels        = {
+    job    = "vps",
+    host   = sys.env("HOST_NAME"),
+    source = "journal",
+  }
+  forward_to    = [loki.process.age.receiver]
+}
+
+// ---------------- Docker containers ----------------
+discovery.docker "local" {
+  host             = coalesce(sys.env("DOCKER_HOST_URL"), "tcp://socket-proxy:2375")
+  refresh_interval = "30s"
+}
+
+discovery.relabel "docker" {
+  targets = discovery.docker.local.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    target_label  = "compose_project"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "compose_service"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_log_stream"]
+    target_label  = "stream"
+  }
+}
+
+loki.source.docker "containers" {
+  host          = coalesce(sys.env("DOCKER_HOST_URL"), "tcp://socket-proxy:2375")
+  targets       = discovery.docker.local.targets
+  relabel_rules = discovery.relabel.docker.rules
+  labels        = {
+    job    = "vps",
+    host   = sys.env("HOST_NAME"),
+    source = "docker",
+  }
+  refresh_interval = "30s"
+  forward_to    = [loki.process.age.receiver]
+}
+
+// On first start Docker returns each container's full log history. Drop anything older than
+// MAX_LOG_AGE (default 12h) so a new agent doesn't flood Loki (Loki rejects >7-day-old lines anyway).
+loki.process "age" {
+  stage.drop {
+    older_than          = coalesce(sys.env("MAX_LOG_AGE"), "12h")
+    drop_counter_reason = "too_old"
+  }
+  // The socket-proxy logs every Docker API call Alloy/Traefik make (~250 lines/min). Keep its
+  // denied/failed requests, drop the successful read-only GETs.
+  stage.match {
+    selector = "{source=\"docker\", compose_service=\"socket-proxy\"}"
+    stage.drop {
+      expression          = " 200 .*\"(GET|HEAD) /"
+      drop_counter_reason = "socket_proxy_ok"
+    }
+  }
+  forward_to = [loki.write.central.receiver]
+}
+
+// ---------------- Loki (central logging server) ----------------
+loki.write "central" {
+  endpoint {
+    url = sys.env("LOKI_PUSH_URL")
+
+    basic_auth {
+      username = sys.env("LOKI_PUSH_USER")
+      password = sys.env("LOKI_PUSH_PASSWORD")
+    }
+
+    // Keep retrying for ~1 h if Loki/DNS is unreachable before dropping a batch
+    min_backoff_period  = "1s"
+    max_backoff_period  = "5m"
+    max_backoff_retries = 20
+  }
+  external_labels = {}
+}

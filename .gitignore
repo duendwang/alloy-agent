@@ -1,0 +1,10 @@
+.env
+data/
+*.bak*
+*.key
+*.pem
+*.crt
+*.p12
+id_*
+*.htpasswd
+acme.json

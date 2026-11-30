@@ -1,0 +1,51 @@
+# Grafana Alloy log shipper: systemd journal + Docker container logs -> central Loki.
+# Identical on every server; per-server values live in .env (see .env.example).
+# Run as the docker user:
+#   sudo -u docker -H sh -c 'cd /home/docker/docker/alloy && docker compose up -d'
+
+services:
+  alloy:
+    image: grafana/alloy:${ALLOY_VERSION:-v1.5.1}
+    hostname: ${HOST_NAME:?missing HOST_NAME}
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy
+      - --disable-reporting
+      - /etc/alloy/config.alloy
+    # Non-root: docker user, plus the host's systemd-journal group to read the journal
+    user: "${PUID:?missing PUID}:${PGID:?missing PGID}"
+    group_add:
+      - "${JOURNAL_GID:?missing JOURNAL_GID}"
+    env_file: .env
+    environment:
+      - TZ=${TZ:-UTC}
+    volumes:
+      - ./config.alloy:/etc/alloy/config.alloy:ro
+      - ./data:/var/lib/alloy
+      - /var/log/journal:/var/log/journal:ro
+      - /run/log/journal:/run/log/journal:ro
+      - /etc/machine-id:/etc/machine-id:ro
+    # Docker API comes from the host's read-only socket-proxy (CONTAINERS=1, EVENTS=1, POST=0),
+    # not from /var/run/docker.sock.
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: ${ALLOY_MEM_LIMIT:-512m}
+    networks:
+      - socket-proxy
+      - loki
+
+networks:
+  socket-proxy:
+    name: ${SOCKET_PROXY_NETWORK:-socket-proxy}
+    external: true
+  # Remote servers: a private local network (push goes out over HTTPS).
+  # Loki host: set LOKI_NETWORK to the Loki compose network and LOKI_NETWORK_EXTERNAL=true
+  # so Alloy reaches http://loki:3100 directly.
+  loki:
+    name: ${LOKI_NETWORK:-alloy}
+    external: ${LOKI_NETWORK_EXTERNAL:-false}
